@@ -208,6 +208,15 @@ summary{cursor:pointer;font-weight:600}
   <div id="results" style="display:flex;flex-direction:column;gap:12px"></div>
 </section>
 
+<section id="try-sec">
+  <h2>4. Try your own team</h2>
+  <p class="hint">Pick five Pokémon from your box and up to three meals, and the page estimates the weekly strength the same way it scores its own suggestions. Nothing is thrown out for being unreliable, so you can see how risky a choice is: the reliability and the ingredient totals are shown with the result. Leave the meals empty to see which dishes the team could cook, and how reliably.</p>
+  <div class="grid" id="try-mons"></div>
+  <div class="grid" id="try-meals"></div>
+  <div class="row"><button id="try-go" class="primary">Estimate this team</button><span id="try-msg" class="hint" role="status"></span></div>
+  <div id="try-out" style="display:flex;flex-direction:column;gap:12px"></div>
+</section>
+
 <section id="gh-sec">
   <details id="gh-panel">
     <summary><h2 style="display:inline">Sync across devices (optional)</h2></summary>
@@ -707,8 +716,38 @@ summary{cursor:pointer;font-weight:600}
           states = next.slice(0, step === teamSize - 1 ? Math.max(B, topM) : B);
           if (!states.length) break;
         }
-        return states.slice(0, topM);
+        // The beam keeps partial teams that cover the ingredients, so it can leave out strong berry Pokémon that a one-for-one swap would bring back.
+        // Try every single swap and keep the improvements. With several candidates wanted, also climb with a slightly relaxed reliability target, because the Monte Carlo check decides afterwards.
+        const base0 = states.slice(0, topM);
+        if (!base0.length) return base0;
+        const outS = new Map(); const add = (st) => { const k = st.team.join(','); if (!outS.has(k)) outS.set(k, st); };
+        if (topM === 1) { add(climb(base0[0], cand, need, runWins, base, logThr)); return Array.from(outS.values()); }
+        base0.forEach(add);
+        base0.slice(0, 3).forEach((st) => add(climb(st, cand, need, runWins, base, logThr)));
+        base0.slice(0, 3).forEach((st) => add(climb(st, cand, need, runWins, base, Math.log(Math.max(0.5, S.threshold - 0.03)))));
+        return Array.from(outS.values());
       }
+      function climb(st, cand, need, runWins, base, thr) {
+        if (!st.team || st.team.length < teamSize) return st;
+        const sc = (t) => { const r = scoreStats(teamStats(t, runWins, base, need.g), need); return r.lp >= thr ? 1000 + (r.score >= 1000 ? r.score - 1000 : (teamStatsDaily(t, runWins, base, need))) : r.lp; };
+        let team = st.team, score = sc(team);
+        for (let iter = 0; iter < 8; iter++) {
+          let bestT = null, bestS = score;
+          for (let pos = 0; pos < team.length; pos++) {
+            for (const c of cand) {
+              if (team.includes(c)) continue;
+              if (!S.allowDupes && team.some((x, i) => i !== pos && box[x].speciesKey === box[c].speciesKey)) continue;
+              const t2 = team.slice(); t2[pos] = c; t2.sort((a, b) => a - b);
+              const s2 = sc(t2);
+              if (s2 > bestS + 1e-9) { bestS = s2; bestT = t2; }
+            }
+          }
+          if (!bestT) break;
+          team = bestT; score = bestS;
+        }
+        return team === st.team ? st : { team, score: scoreStats(teamStats(team, runWins, base, need.g), need).score };
+      }
+      function teamStatsDaily(t, runWins, base, need) { const s = teamStats(t, runWins, base, need.g); return (s.bS + (S.useSkills ? s.sS : 0)) * days / 1e6; }
 
       // weekly strength split for a set of runs (uses real helping-bonus counts)
       function breakdown(runs, factors) {
@@ -788,8 +827,17 @@ summary{cursor:pointer;font-weight:600}
           const ok = plans.filter((p) => p.mc.p >= S.threshold - 0.01);
           const pickFrom = ok.length ? ok : plans;
           pickFrom.sort((a, b) => ok.length ? val(b) - val(a) : b.mc.p - a.mc.p);
-          const cur = pickFrom[0];
-          if (needList.length) cur.mc = monteCarlo(cur, needList, S, wins, 3000, seed + 1);
+          let cur = pickFrom[0];
+          if (needList.length) {
+            // confirm the strongest candidates with the long Monte Carlo run; take the first that really meets the target
+            let bestChk = null;
+            for (const cd of pickFrom.slice(0, ok.length ? 4 : 1)) {
+              cd.mc = monteCarlo(cd, needList, S, wins, 3000, seed + 1);
+              if (!bestChk || cd.mc.p > bestChk.mc.p) bestChk = cd;
+              if (cd.mc.p >= S.threshold) { cur = cd; break; }
+              cur = bestChk;
+            }
+          }
           tried.push({ k, p: cur.mc.p });
           cur.need = needList; cur.tried = tried;
           if (!best || cur.mc.p > best.mc.p + 1e-9) best = cur;
@@ -829,18 +877,17 @@ summary{cursor:pointer;font-weight:600}
       }
 
       // evaluate a meal plan on a team schedule that is already chosen; null if it cannot be made reliably
-      function solveFixed(plan, runsSpec) {
+      function solveFixed(plan, runsSpec, force) {
         const needList = plan.need.map((x) => ({ g: x.g, a: x.a, n: ING_NAMES[x.g] }));
         const pl = { k: runsSpec.length - 1, runs: runsSpec.map((r) => ({ wins: r.wins, idxs: r.idxs, team: r.idxs.map((mi) => box[mi]) })), need: needList, tried: [] };
         if (needList.length) {
           const need = { g: needList.map((x) => x.g), a: needList.map((x) => x.a) }; const nl = need.g.length;
           const tot = { mu: new Float64Array(nl), v: new Float64Array(nl), bS: 0, sS: 0 };
           runsSpec.forEach((r) => { const st = teamStats(r.idxs, r.wins, { mu: new Float64Array(nl), v: new Float64Array(nl), bS: 0, sS: 0 }, need.g); for (let j = 0; j < nl; j++) { tot.mu[j] += st.mu[j]; tot.v[j] += st.v[j]; } });
-          if (scoreStats(tot, need).lp < logThr - 0.3) return null;
-          pl.mc = monteCarlo(pl, needList, S, wins, 500, 777);
-          if (pl.mc.p < S.threshold - 0.01) return null;
+          if (!force && scoreStats(tot, need).lp < logThr - 0.3) return null;
+          if (!force) { pl.mc = monteCarlo(pl, needList, S, wins, 500, 777); if (pl.mc.p < S.threshold - 0.01) return null; }
           pl.mc = monteCarlo(pl, needList, S, wins, 3000, 778);
-          if (pl.mc.p < S.threshold) return null;
+          if (!force && pl.mc.p < S.threshold) return null;
         } else pl.mc = { p: 1, N: 1, mean: [] };
         pl.bd = breakdown(pl.runs);
         return result(plan, pl);
@@ -957,6 +1004,59 @@ summary{cursor:pointer;font-weight:600}
     function combine(type, wd, sd) {
       return { type, weekday: wd, sunday: sd, rank: wd.rank + sd.rank, cooking: wd.cooking + sd.cooking, berries: wd.berries + sd.berries, skills: wd.skills + sd.skills, total: wd.total + sd.total,
         reliable: wd.reliable && sd.reliable };
+    }
+
+    // score a team and meals chosen by the person: the same maths as the search, but nothing is rejected for being unreliable
+    function evaluateTeam(box, S, cfg, idxs, names) {
+      const wins = buildWindows(S);
+      const pW = createPlanner(box, S, wins, { days: 6 }), pS = createPlanner(box, S, wins, { days: 1 });
+      const recs = (names || []).filter(Boolean).map((n) => DATA.recipes.find((r) => r.name === n)).filter(Boolean);
+      const mk = (planner, sunday) => {
+        const potLimit = Math.round(S.potSize * (S.camp ? 1.5 : 1) * (sunday ? 2 : 1));
+        const crit = sunday ? 1.6 : 6 * 1.1;
+        recs.forEach((r) => {
+          r._lvl = (cfg.recipeLevels && cfg.recipeLevels[r.name]) || S.recipeLevel; r._str = recipeStrength(r, r._lvl);
+          const n = r.ings.reduce((s, x) => s + x.a, 0);
+          if (n > potLimit) throw new Error(r.display + ' needs ' + n + ' ingredients, more than the pot holds (' + potLimit + ').');
+        });
+        const m = new Map(); recs.forEach((r) => r.ings.forEach((x) => { const g = ING_IDX[x.n]; m.set(g, (m.get(g) || 0) + x.a); }));
+        const need = Array.from(m.entries()).map(([g, a]) => ({ g, a }));
+        return { recipes: recs, need, cookWeekly: recs.reduce((s, r) => s + r._str, 0) * crit * planner.areaMult, type: recs.length ? recs[0].type : 'none' };
+      };
+      const spec = [{ wins: wins.map((w, i) => i), idxs: idxs.slice() }];
+      let wr = pW.solveFixed(mk(pW, false), spec, true), sr = pS.solveFixed(mk(pS, true), spec, true);
+      if (S.simEnergy !== false) { wr = pW.simulateResult(wr); sr = pS.simulateResult(sr); }
+      return combine(recs.length ? recs[0].type : 'none', wr, sr);
+    }
+
+    // for a team the person has chosen: how reliably each dish could be cooked, whether or not it is realistic
+    function suggestMeals(box, S, cfg, idxs) {
+      const wins = buildWindows(S);
+      const pW = createPlanner(box, S, wins, { days: 6 }), pS = createPlanner(box, S, wins, { days: 1 });
+      const spec = [{ wins: wins.map((w, i) => i), idxs: idxs.slice() }];
+      const E0 = { recipes: [], need: [], cookWeekly: 0, type: 'none' };
+      let bw = pW.solveFixed(E0, spec, true), bs = pS.solveFixed(E0, spec, true);
+      if (S.simEnergy !== false) { bw = pW.simulateResult(bw); bs = pS.simulateResult(bs); }
+      const berries = bw.berries + bs.berries; const skills = bw.skills + bs.skills;
+      const potW = Math.round(S.potSize * (S.camp ? 1.5 : 1)), potS = potW * 2;
+      const plan = (r, n, sunday, planner) => {
+        const m = new Map(); r.ings.forEach((x) => m.set(ING_IDX[x.n], x.a * n));
+        const need = Array.from(m.entries()).map(([g, a]) => ({ g, a }));
+        return { recipes: Array.from({ length: n }, () => r), need, cookWeekly: n * r._str * (sunday ? 1.6 : 6 * 1.1) * planner.areaMult, type: r.type };
+      };
+      const rows = [];
+      DATA.recipes.forEach((r) => {
+        if (!r.ings.length || (cfg.disabled && cfg.disabled[r.name])) return;
+        if (r.ings.reduce((s, x) => s + x.a, 0) > potW) return;
+        r._lvl = (cfg.recipeLevels && cfg.recipeLevels[r.name]) || S.recipeLevel; r._str = recipeStrength(r, r._lvl);
+        const ev = (n) => { const a = pW.solveFixed(plan(r, n, false, pW), spec, true), b = pS.solveFixed(plan(r, n, true, pS), spec, true); return { a, b, p: Math.min(a.p, b.p) }; };
+        const e1 = ev(1), e2 = ev(2), e3 = ev(3);
+        const need = e3.a.best.need, mean = e3.a.best.mc.mean;
+        let lim = null, worst = 1;
+        need.forEach((n, j) => { const ratio = mean[j] / n.a; if (ratio < worst) { worst = ratio; lim = { name: n.n, need: n.a, made: mean[j] }; } });
+        rows.push({ recipe: r, p1: e1.p, p2: e2.p, p3: e3.p, cookPer: (e3.a.cooking + e3.b.cooking) / 3, limiting: lim, perMeal: r.ings.map((x) => x.a + ' ' + x.n).join(', '), reliable3: e3.p >= S.threshold });
+      });
+      return { rows, berries, skills, threshold: S.threshold };
     }
 
     async function solveAll(box, S, cfg, onProgress, shouldCancel) {
@@ -1091,7 +1191,7 @@ summary{cursor:pointer;font-weight:600}
       return { entries, warnings };
     }
 
-    return { NI, ING_NAMES, SPECIES, NATURES, SUBS, simulateEnergy, intervalSec, prepMon, buildWindows, intervalSec, windowMoments, recipeStrength, monteCarlo, solveAll, buildPlans, parseBox, resolveIngredient, norm, createPlanner };
+    return { NI, ING_NAMES, SPECIES, NATURES, SUBS, simulateEnergy, intervalSec, prepMon, buildWindows, intervalSec, windowMoments, recipeStrength, monteCarlo, solveAll, evaluateTeam, suggestMeals, buildPlans, parseBox, resolveIngredient, norm, createPlanner };
   }
 
   const api = { createEngine };
@@ -1190,7 +1290,7 @@ function subsCell(m){
   return out.join(', ')||'none';
 }
 function renderBox(){
-  $('box-count').textContent=box.length+' Pokémon in your box.';
+  $('box-count').textContent=box.length+' Pokémon in your box.'; if(typeof refreshTry==='function') setTimeout(refreshTry,0);
   const tb=$('box-table'); tb.innerHTML='';
   box.forEach((m,i)=>{
     const d=document.createElement('div'); d.className='bx'; d.setAttribute('role','listitem');
@@ -1377,6 +1477,7 @@ $('btn-run').onclick=async()=>{
   const overall=types.map(t=>t.best).filter(Boolean).sort((a,b)=>b.rank-a.rank)[0];
   const mealBest=types.map(t=>t.bestMeal).filter(Boolean).sort((a,b)=>b.cooking-a.cooking)[0];
   const cap=s=>s.charAt(0).toUpperCase()+s.slice(1);
+  lastBest=overall?{core:overall.cooking+overall.berries}:null;
   if(overall){
     res.appendChild(renderCombo('Best overall strength',overall,S,labels,'pass',cap(overall.type)+' week'));
     if(mealBest&&mealBest!==overall) res.appendChild(renderCombo('Best meal build',mealBest,S,labels,'near',cap(mealBest.type)+' week'));
@@ -1509,7 +1610,61 @@ const prev=load('psbox'); if(Array.isArray(prev)&&prev.length) entries=prev;
 renderGrid();
 rebuild();
 ghFill(); if(GH.cfg) ghPull();
+
+// ================= try your own team =================
+let lastBest=null;
+const tryStore=()=>load('psteam')||{mons:[],meals:[]};
+function tryLabel(m){ return m.sp.name+(m.nickname?' ('+m.nickname+')':'')+' Lv '+m.level; }
+function refreshTry(){
+  const st=tryStore(); const wrap=$('try-mons'); if(!wrap) return; wrap.innerHTML=''; 
+  for(let i=0;i<5;i++){ const l=document.createElement('label'); l.textContent='Pokémon '+(i+1); const s=document.createElement('select'); s.dataset.t=i;
+    s.innerHTML='<option value="">(choose)</option>'+box.map((m,k)=>'<option value="'+k+'"'+(String(st.mons[i])===String(k)?' selected':'')+'>'+esc(tryLabel(m))+'</option>').join('');
+    l.appendChild(s); wrap.appendChild(l); }
+  const mw=$('try-meals'); if(mw.children.length===0){
+    ['Breakfast','Lunch','Dinner'].forEach((nm,i)=>{ const l=document.createElement('label'); l.textContent=nm; const s=document.createElement('select'); s.dataset.m=i;
+      s.innerHTML='<option value="">(none)</option>'+['curry','salad','dessert'].map(ty=>'<optgroup label="'+ty.charAt(0).toUpperCase()+ty.slice(1)+'">'+DATA.recipes.filter(r=>r.type===ty).map(r=>'<option value="'+esc(r.name)+'"'+((st.meals||[])[i]===r.name?' selected':'')+'>'+esc(r.display)+'</option>').join('')+'</optgroup>').join('');
+      l.appendChild(s); mw.appendChild(l); }); }
+}
+$('try-sec').addEventListener('change',()=>{ store('psteam',{mons:[...$('try-mons').querySelectorAll('select')].map(s=>s.value),meals:[...$('try-meals').querySelectorAll('select')].map(s=>s.value)}); });
+$('try-go').onclick=async()=>{
+  const idxs=[...$('try-mons').querySelectorAll('select')].map(s=>s.value).filter(v=>v!=='').map(Number);
+  const names=[...$('try-meals').querySelectorAll('select')].map(s=>s.value);
+  if(idxs.length!==5||new Set(idxs).size!==5){ $('try-msg').textContent='Choose five different Pokémon.'; return; }
+  const S=settings(); const cfg={ recipeLevels:recipeCfg.levels, disabled:recipeCfg.disabled };
+  if(!names.some(Boolean)){
+    $('try-msg').textContent='Checking every dish.'; $('try-go').disabled=true; await new Promise(r=>setTimeout(r,30));
+    let sg; try{ sg=E.suggestMeals(box,S,cfg,idxs); }catch(err){ $('try-msg').textContent=err.message; $('try-go').disabled=false; return; }
+    const out=$('try-out'); out.innerHTML=''; const thr=S.threshold;
+    const lvl=r=>r.p3>=thr?3:r.p2>=thr?2:r.p1>=thr?1:0;
+    const pill=p=>'<span class="pill '+(p>=thr?'good':'warn')+'">'+(p>=0.995?'100':p<0.005?'0':(p*100).toFixed(p<0.1||p>0.9?1:0))+'%</span>';
+    const ok=sg.rows.filter(r=>r.p1>=0.01).sort((a,b)=>(lvl(b)-lvl(a))||(lvl(a)===0?(b.p1-a.p1):(b.cookPer-a.cookPer)));
+    const far=sg.rows.filter(r=>r.p1<0.01).sort((a,b)=>b.cookPer-a.cookPer);
+    const cap=s=>s.charAt(0).toUpperCase()+s.slice(1);
+    let h='<p class="hint" style="margin:0">Berries from this team come to about '+fmt(sg.berries)+' weekly strength whatever it cooks. Each percentage is how often the team can make that dish for 1, 2 or 3 of the day\'s meals, for every day of the week including Sunday. Green means it meets your '+Math.round(thr*100)+'% target. "Adds" is the weekly cooking strength one meal of that dish gives.</p>';
+    h+='<div class="tablewrap"><table><thead><tr><th>Dish</th><th>Needs per meal</th><th>1 a day</th><th>2 a day</th><th>3 a day</th><th>Adds</th><th>Runs short of</th></tr></thead><tbody>';
+    ok.forEach(r=>{ h+='<tr><td>'+esc(r.recipe.display)+' <span class="hint" style="width:auto">'+cap(r.recipe.type)+'</span></td><td>'+esc(r.perMeal)+'</td><td>'+pill(r.p1)+'</td><td>'+pill(r.p2)+'</td><td>'+pill(r.p3)+'</td><td>'+fmt(r.cookPer)+'</td><td>'+(r.p3>=thr||!r.limiting?'':esc(r.limiting.name)+' (3 meals need '+r.limiting.need+', about '+r.limiting.made.toFixed(0)+' made)')+'</td></tr>'; });
+    h+='</tbody></table></div>';
+    if(!ok.length) h+='<p class="hint">This team cannot cook any dish even once a day.</p>';
+    if(far.length) h+='<details><summary>Out of reach for this team ('+far.length+' dishes)</summary><p class="hint" style="margin:6px 0">'+far.map(r=>esc(r.recipe.display)+(r.limiting?' (short of '+esc(r.limiting.name)+')':'')).join(', ')+'</p></details>';
+    h+='<p class="hint" style="margin:0">To test a mix, such as two of one dish and one of another, choose the meals above and press the button again.</p>';
+    const box_=document.createElement('div'); box_.innerHTML=h; out.appendChild(box_);
+    $('try-msg').textContent='Done.'; $('try-go').disabled=false; return;
+  }
+  $('try-msg').textContent='Working it out.'; $('try-go').disabled=true; await new Promise(r=>setTimeout(r,30));
+  let c; try{ c=E.evaluateTeam(box,S,cfg,idxs,names); }catch(err){ $('try-msg').textContent=err.message; $('try-go').disabled=false; return; }
+  const labels=windowLabels(S,E.buildWindows(S)); const out=$('try-out'); out.innerHTML='';
+  const core=c.cooking+c.berries; let cmp='';
+  if(lastBest){ const d=core-lastBest.core; cmp=(d>=0?fmt(d)+' ahead of':fmt(-d)+' behind')+' the best overall from the last search ('+fmt(lastBest.core)+')'; }
+  out.appendChild(renderCombo('Your team',c,S,labels,c.reliable?'pass':'near',cmp));
+  const w=c.weekday.best.mc, short=c.weekday.best.need.map((n,j)=>({n,m:w.mean[j]})).filter(x=>x.m<x.n.a);
+  const p=document.createElement('p'); p.className=c.reliable?'hint':'warn';
+  p.textContent=c.reliable?'This team cooks the planned meals reliably, so the estimate should hold.':'This team cooks the planned meals only '+Math.round(Math.min(c.weekday.p,c.sunday.p)*1000)/10+'% of the time (the target is '+Math.round(S.threshold*100)+'%).'+(short.length?' On average it falls short of '+short.map(x=>x.n.n+' (needs '+x.n.a+', about '+x.m.toFixed(0)+' made)').join(', ')+'.':'')+' The estimate counts the meals as cooked, so treat it as optimistic.';
+  out.appendChild(p); $('try-msg').textContent='Done.'; $('try-go').disabled=false;
+};
+refreshTry();
+
 })();
+
 </script>
 </body>
 </html>
